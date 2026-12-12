@@ -131,6 +131,16 @@ class Consulta(models.Model):
         default="192.168.1.1", blank=True, null=True
     )
 
+    respuesta_ejemplo = models.TextField(
+        blank=True,
+        default="",
+        help_text=(
+            "Trama de respuesta completa en hex (con id, funcion, byte count "
+            "y CRC), por ejemplo la del manual del fabricante. Solo se usa "
+            "para la vista previa del parser."
+        ),
+    )
+
     def __str__(self):
         return self.nombre
 

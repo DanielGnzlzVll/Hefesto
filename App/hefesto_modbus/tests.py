@@ -644,3 +644,89 @@ class DecodificarRespuestaTests(SimpleTestCase):
     def test_too_short(self):
         with self.assertRaises(preview.TramaInvalida):
             preview.decodificar_respuesta(b"\x01\x03", "RTU/SERIAL", [])
+
+
+class VistaPreviaAdminTests(TestCase):
+    def setUp(self):
+        from django.contrib.auth.models import User
+        from django.urls import reverse
+
+        self.url = reverse("admin:hefesto_modbus_consulta_vista_previa")
+        self.client.force_login(User.objects.get(username="admin"))
+
+    def post(self, datos):
+        import json
+
+        return self.client.post(
+            self.url, json.dumps(datos), content_type="application/json"
+        )
+
+    def test_decodes_form_values_without_saving(self):
+        frame = rtu(b"\x01\x03\x04\x80\x00\x43\x66")
+        response = self.post(
+            {
+                "respuesta": frame.hex(" "),
+                "tipo_conexion": "RTU/SERIAL",
+                "numero_registros": "2",
+                "variables": [
+                    {
+                        "nombre": "voltaje",
+                        "tipo_dato": ">f",
+                        "byte_order": "CDAB",
+                        "longitud_texto": "1",
+                        "desplazamiento": "0",
+                        "cantidad": "1",
+                        "escala": "2",
+                        "offset": "",
+                    },
+                    {"nombre": "malo", "cantidad": "x"},
+                    {"nombre": "alto", "tipo_dato": ">h", "desplazamiento": "2"},
+                ],
+            }
+        )
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data["trama"]["crc_ok"])
+        self.assertEqual(data["variables"][0]["items"][0]["valor"], 461.0)
+        self.assertTrue(data["variables"][1]["error"])
+        self.assertEqual(
+            data["variables"][2]["items"][0]["valor"], 0x4366
+        )
+        self.assertEqual(models.VariableLectura.objects.count(), 0)
+
+    def test_invalid_hex(self):
+        response = self.post({"respuesta": "zz", "variables": []})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("hex", response.json()["error"])
+
+    def test_nan_is_sent_as_text(self):
+        frame = rtu(b"\x01\x03\x04\x7f\xc0\x00\x00")
+        response = self.post(
+            {
+                "respuesta": frame.hex(),
+                "variables": [
+                    {"nombre": "f", "tipo_dato": ">f", "byte_order": "ABCD"}
+                ],
+            }
+        )
+        self.assertEqual(response.json()["variables"][0]["items"][0]["valor"], "nan")
+
+    def test_requires_post_and_staff(self):
+        self.assertEqual(self.client.get(self.url).status_code, 405)
+        self.client.logout()
+        response = self.post({"respuesta": "01", "variables": []})
+        self.assertEqual(response.status_code, 302)
+
+    def test_change_form_renders_preview(self):
+        consulta = make_consulta()
+        models.VariableLectura.objects.create(consulta=consulta, nombre="v")
+        from django.urls import reverse
+
+        response = self.client.get(
+            reverse(
+                "admin:hefesto_modbus_consulta_change", args=[consulta.pk]
+            )
+        )
+        self.assertContains(response, "data-preview-url")
+        self.assertContains(response, "modbus-vista-previa")
+        self.assertContains(response, "hefesto_modbus_preview.js")

@@ -319,6 +319,11 @@ def extract_data(data, var, item):
     return value
 
 
+def escalar_valor(value_raw, var):
+    """Aplica la escala y el offset de la variable: (valor*escala)+offset"""
+    return (float(value_raw) * var.escala) + var.offset
+
+
 def parse_variables_lectura(consulta, dev, request_raw, response_raw):
 
     package = ""
@@ -355,9 +360,7 @@ def parse_variables_lectura(consulta, dev, request_raw, response_raw):
             if var.tipo_dato == "s":
                 item_dic["value"] = value_raw.decode().replace("\x00", "")
             else:
-                item_dic["value"] = (
-                    float(value_raw) * var.escala
-                ) + var.offset
+                item_dic["value"] = escalar_valor(value_raw, var)
 
             var_list.append(item_dic.copy())
     return var_list

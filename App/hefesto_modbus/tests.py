@@ -7,7 +7,7 @@ from django.utils.timezone import now
 
 from hefesto_core import models as hmodels
 
-from . import models, services, utils
+from . import models, preview, services, utils
 
 
 def rtu(frame):
@@ -503,3 +503,144 @@ class ProcesarConsultasTests(TestCase):
             services.procesar_consultas()
         self.consulta.refresh_from_db()
         self.assertEqual(self.consulta.proximo_request, scheduled)
+
+
+class ParseHexTests(SimpleTestCase):
+    def test_accepts_common_separators_and_prefixes(self):
+        self.assertEqual(
+            preview.parse_hex("01 03,0x04:0A-ff\n0B"),
+            b"\x01\x03\x04\x0a\xff\x0b",
+        )
+
+    def test_rejects_invalid_text(self):
+        for texto in ["", "   ", "01 0G", "013", None]:
+            with self.assertRaises(preview.TramaInvalida):
+                preview.parse_hex(texto)
+
+
+class DecodificarRespuestaTests(SimpleTestCase):
+    def var(self, **kwargs):
+        params = {
+            "nombre": "v",
+            "tipo_dato": ">h",
+            "byte_order": "AB",
+            "longitud_texto": 1,
+            "desplazamiento": 0,
+            "cantidad": 1,
+            "escala": 1,
+            "offset": 0,
+        }
+        params.update(kwargs)
+        return models.VariableLectura(**params)
+
+    def test_rtu_float32_word_swapped_like_a_meter_manual(self):
+        # Voltaje 230.5 V (0x43668000) en orden CDAB, como lo publican
+        # muchos medidores de energia.
+        frame = rtu(b"\x01\x03\x04\x80\x00\x43\x66")
+        result = preview.decodificar_respuesta(
+            frame.hex(" "),
+            "RTU/SERIAL",
+            [self.var(nombre="voltaje", tipo_dato=">f", byte_order="CDAB")],
+            numero_registros=2,
+        )
+        self.assertEqual(result["errores"], [])
+        self.assertEqual(result["advertencias"], [])
+        self.assertTrue(result["trama"]["crc_ok"])
+        self.assertEqual(result["trama"]["dispositivo"], 1)
+        self.assertEqual(result["trama"]["byte_count"], 4)
+        [item] = result["variables"][0]["items"]
+        self.assertEqual(item["nombre"], "voltaje")
+        self.assertEqual(item["bytes"], "80 00 43 66")
+        self.assertEqual(item["valor"], 230.5)
+
+    def test_scale_offset_cantidad_and_desplazamiento(self):
+        frame = rtu(b"\x01\x03\x06\x00\x0a\x00\x14\x00\x1e")
+        var = self.var(
+            nombre="i", desplazamiento=2, cantidad=2, escala=0.1, offset=1
+        )
+        result = preview.decodificar_respuesta(frame, "RTU/SERIAL", [var])
+        items = result["variables"][0]["items"]
+        self.assertEqual([i["nombre"] for i in items], ["i1", "i2"])
+        self.assertEqual([i["valor_crudo"] for i in items], [20, 30])
+        self.assertAlmostEqual(items[0]["valor"], 3.0)
+        self.assertAlmostEqual(items[1]["valor"], 4.0)
+
+    def test_same_value_as_the_daemon(self):
+        consulta = models.Consulta(
+            nombre="med", tipo_conexion="RTU/SERIAL", numero_registros=2
+        )
+        var = self.var(tipo_dato=">I", byte_order="CDAB", escala=0.01)
+        frame = rtu(b"\x01\x03\x04\x86\xa0\x00\x01")
+        with mock.patch.object(
+            models.Consulta, "variablelectura_set", create=True
+        ) as related:
+            related.all.return_value = [var]
+            [daemon] = services.parse_variables_lectura(
+                consulta, 1, b"", frame
+            )
+        [item] = preview.decodificar_respuesta(
+            frame, "RTU/SERIAL", [var]
+        )["variables"][0]["items"]
+        self.assertEqual(item["valor"], daemon["value"])
+        self.assertAlmostEqual(item["valor"], 1000.0)
+
+    def test_ascii(self):
+        frame = rtu(b"\x01\x03\x04AB\x00\x00")
+        var = self.var(tipo_dato="s", longitud_texto=4)
+        [item] = preview.decodificar_respuesta(
+            frame, "RTU/SERIAL", [var]
+        )["variables"][0]["items"]
+        self.assertEqual(item["valor"], "AB")
+
+    def test_tcp(self):
+        frame = tcp(b"\x01\x03\x02\xff\xfe")
+        [item] = preview.decodificar_respuesta(
+            frame, "TCP/TCP", [self.var()]
+        )["variables"][0]["items"]
+        self.assertEqual(item["valor"], -2)
+
+    def test_bad_crc_is_a_warning_but_still_decodes(self):
+        frame = b"\x01\x03\x02\x00\x05\x00\x00"
+        result = preview.decodificar_respuesta(
+            frame, "RTU/SERIAL", [self.var()]
+        )
+        self.assertFalse(result["trama"]["crc_ok"])
+        self.assertIn("CRC", result["advertencias"][0])
+        self.assertEqual(result["variables"][0]["items"][0]["valor"], 5)
+
+    def test_register_count_mismatch_warning(self):
+        frame = rtu(b"\x01\x03\x02\x00\x05")
+        result = preview.decodificar_respuesta(
+            frame, "RTU/SERIAL", [self.var()], numero_registros=2
+        )
+        self.assertIn("2 registros", result["advertencias"][0])
+
+    def test_not_enough_data_marks_the_item(self):
+        frame = rtu(b"\x01\x03\x02\x00\x05")
+        var = self.var(tipo_dato=">f", byte_order="ABCD")
+        [item] = preview.decodificar_respuesta(
+            frame, "RTU/SERIAL", [var]
+        )["variables"][0]["items"]
+        self.assertIsNone(item["valor"])
+        self.assertIn("Faltan datos", item["error"])
+
+    def test_incompatible_byte_order(self):
+        frame = rtu(b"\x01\x03\x04\x00\x00\x00\x00")
+        var = self.var(tipo_dato=">f", byte_order="AB")
+        [resultado] = preview.decodificar_respuesta(
+            frame, "RTU/SERIAL", [var]
+        )["variables"]
+        self.assertIn("byte order", resultado["error"])
+        self.assertEqual(resultado["items"], [])
+
+    def test_modbus_exception_response(self):
+        frame = rtu(b"\x01\x83\x02")
+        result = preview.decodificar_respuesta(
+            frame, "RTU/SERIAL", [self.var()]
+        )
+        self.assertIn("Direccion de datos ilegal", result["errores"][0])
+        self.assertEqual(result["variables"], [])
+
+    def test_too_short(self):
+        with self.assertRaises(preview.TramaInvalida):
+            preview.decodificar_respuesta(b"\x01\x03", "RTU/SERIAL", [])

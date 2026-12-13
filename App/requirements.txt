@@ -1,5 +1,5 @@
 pyserial==3.4
-django==6.1.1
+django==6.1.4
 django-solo==2.5.1
 requests==2.33.0
 psycopg2-binary==2.9.13
